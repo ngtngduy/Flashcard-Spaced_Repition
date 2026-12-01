@@ -107,7 +107,9 @@ fun MemoraLinearProgressBar(
             .clip(RoundedCornerShape(50)),
         color = color,
         trackColor = trackColor,
-        strokeCap = StrokeCap.Round
+        strokeCap = StrokeCap.Round,
+        gapSize = 0.dp,
+        drawStopIndicator = {}
     )
 }
 

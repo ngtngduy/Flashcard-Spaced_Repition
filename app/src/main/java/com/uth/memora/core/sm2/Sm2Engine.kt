@@ -17,6 +17,11 @@ object Sm2Engine {
 
     const val STEP_AGAIN_MINUTES = 1L
     const val STEP_HARD_MINUTES = 10L
+    const val SECOND_REVIEW_HARD_DAYS = 3
+    const val SECOND_REVIEW_GOOD_DAYS = 6
+    const val SECOND_REVIEW_EASY_DAYS = 8
+    const val HARD_INTERVAL_MULTIPLIER = 0.8
+    const val EASY_INTERVAL_MULTIPLIER = 1.3
     private const val MILLIS_PER_MINUTE = 60_000L
 
     data class ReviewComputationResult(
@@ -248,12 +253,13 @@ object Sm2Engine {
     }
 
     /**
-     * Quy tắc cho Thẻ đã học (REVIEW - Mục 7.4):
+     * Quy tắc cho Thẻ đã học (REVIEW - Mục 7.4, hiệu chỉnh phân tách Khó/Nhớ tốt/Dễ kiểu Anki-SM2):
      * - Chưa nhớ (q=1): lapses + 1, EF giảm theo công thức, repetitions = 0, interval = 0, về LEARNING (1 phút).
      * - Khó, Nhớ tốt, Dễ (q=3,4,5):
-     *   + Tính EF mới trước.
-     *   + Nếu repetitions hiện tại == 1: interval mới = 6 ngày (hoặc tính cả số ngày quá hạn nếu ôn trễ).
-     *   + Nếu repetitions >= 2: interval mới = round(interval_hiệu_dụng * EF_mới).
+     *   + Tính EF mới trước theo công thức SM-2 chuẩn.
+     *   + Nhớ tốt (q=4): giữ nguyên chuỗi SM-2 chuẩn (lần ôn 2 = 6 ngày, từ lần 3 = round(interval_hiệu_dụng * EF_mới)).
+     *   + Khó (q=3): rút ngắn hơn Nhớ tốt (lần ôn 2 = 3 ngày; từ lần 3 = round(interval_hiệu_dụng * EF_mới * 0.8), luôn < Nhớ tốt khi có thể).
+     *   + Dễ (q=5): dài hơn Nhớ tốt (lần ôn 2 = 8 ngày; từ lần 3 = round(interval_hiệu_dụng * EF_mới * 1.3), luôn > Nhớ tốt).
      *   + Khoảng cách mới luôn lớn hơn khoảng cách cũ ít nhất 1 ngày.
      */
     private fun evaluateGraduatedReviewCard(
@@ -296,13 +302,54 @@ object Sm2Engine {
         }
         val effectiveBaseInterval = max(1, card.interval + overdueDays)
 
-        val rawNextInterval = if (card.repetitions == 1) {
-            if (overdueDays == 0) 6 else max(6, (effectiveBaseInterval * newEf).roundToInt())
+        val goodEf = calculateNewEaseFactor(card.easeFactor, ReviewQuality.GOOD)
+        val rawGoodInterval = if (card.repetitions == 1) {
+            if (overdueDays == 0) {
+                SECOND_REVIEW_GOOD_DAYS
+            } else {
+                max(SECOND_REVIEW_GOOD_DAYS, (effectiveBaseInterval * goodEf).roundToInt())
+            }
         } else {
-            (effectiveBaseInterval * newEf).roundToInt()
+            (effectiveBaseInterval * goodEf).roundToInt()
         }
+        val goodInterval = max(card.interval + 1, rawGoodInterval)
 
-        val finalInterval = max(card.interval + 1, rawNextInterval)
+        val finalInterval = when (quality) {
+            ReviewQuality.GOOD -> goodInterval
+            ReviewQuality.HARD -> {
+                val rawHard = if (card.repetitions == 1) {
+                    if (overdueDays == 0) {
+                        SECOND_REVIEW_HARD_DAYS
+                    } else {
+                        max(
+                            SECOND_REVIEW_HARD_DAYS,
+                            (effectiveBaseInterval * newEf * HARD_INTERVAL_MULTIPLIER).roundToInt()
+                        )
+                    }
+                } else {
+                    (effectiveBaseInterval * newEf * HARD_INTERVAL_MULTIPLIER).roundToInt()
+                }
+                val minHard = card.interval + 1
+                val maxHard = max(minHard, goodInterval - 1)
+                rawHard.coerceIn(minHard, maxHard)
+            }
+            ReviewQuality.EASY -> {
+                val rawEasy = if (card.repetitions == 1) {
+                    if (overdueDays == 0) {
+                        SECOND_REVIEW_EASY_DAYS
+                    } else {
+                        max(
+                            SECOND_REVIEW_EASY_DAYS,
+                            (effectiveBaseInterval * newEf * EASY_INTERVAL_MULTIPLIER).roundToInt()
+                        )
+                    }
+                } else {
+                    (effectiveBaseInterval * newEf * EASY_INTERVAL_MULTIPLIER).roundToInt()
+                }
+                max(goodInterval + 1, rawEasy)
+            }
+            ReviewQuality.AGAIN -> 0 // Đã xử lý ở nhánh trên
+        }
         val updated = card.copy(
             state = CardState.REVIEW,
             easeFactor = newEf,
