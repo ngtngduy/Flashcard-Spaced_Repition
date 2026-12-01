@@ -68,6 +68,39 @@ class Sm2EngineTest {
     }
 
     @Test
+    fun `test graduated review buttons produce strictly increasing intervals for HARD GOOD EASY`() {
+        // Thẻ ở lần ôn thứ 2 (repetitions = 1, interval = 1, ôn đúng hạn)
+        val secondReviewCard = Card(
+            id = "c_rep1",
+            deckId = "d1",
+            word = "emphasize",
+            meaning = "nhấn mạnh",
+            state = CardState.REVIEW,
+            easeFactor = 2.5,
+            repetitions = 1,
+            interval = 1,
+            dueDay = 101L
+        )
+        val labelsRep1 = Sm2Engine.previewButtonIntervals(secondReviewCard, currentLearningDay = 101L)
+        assertEquals("1 phút", labelsRep1[ReviewQuality.AGAIN])
+        assertEquals("3 ngày", labelsRep1[ReviewQuality.HARD])
+        assertEquals("6 ngày", labelsRep1[ReviewQuality.GOOD])
+        assertEquals("8 ngày", labelsRep1[ReviewQuality.EASY])
+
+        // Thẻ ở lần ôn thứ 3 (repetitions = 2, interval = 6, ôn đúng hạn)
+        val thirdReviewCard = secondReviewCard.copy(
+            repetitions = 2,
+            interval = 6,
+            dueDay = 107L
+        )
+        val labelsRep2 = Sm2Engine.previewButtonIntervals(thirdReviewCard, currentLearningDay = 107L)
+        assertEquals("1 phút", labelsRep2[ReviewQuality.AGAIN])
+        assertEquals("11 ngày", labelsRep2[ReviewQuality.HARD])
+        assertEquals("15 ngày", labelsRep2[ReviewQuality.GOOD])
+        assertEquals("20 ngày", labelsRep2[ReviewQuality.EASY])
+    }
+
+    @Test
     fun `test lapse on graduated review card resets interval and increments lapses`() {
         val reviewCard = Card(
             id = "c2",
