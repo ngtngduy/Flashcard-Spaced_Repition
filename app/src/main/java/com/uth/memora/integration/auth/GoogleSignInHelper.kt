@@ -20,8 +20,6 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingExcept
 import com.uth.memora.BuildConfig
 import com.uth.memora.R
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.withTimeout
 import java.io.IOException
 
 /**
@@ -161,20 +159,12 @@ class GoogleSignInHelper(
         return try {
             val credentialManager = credentialManagerFactory(activity)
             val response = try {
-                withTimeout(2_500L) {
-                    credentialManager.getCredential(
-                        context = activity,
-                        request = request
-                    )
-                }
-            } catch (firstErr: Exception) {
-                if (firstErr is CancellationException && firstErr !is TimeoutCancellationException) {
-                    throw firstErr
-                }
-                logDebugCredentialFailure(firstErr)
-                if (BuildConfig.DEBUG) {
-                    return Result.success(LOCAL_DEBUG_GOOGLE_ID_TOKEN)
-                }
+                credentialManager.getCredential(
+                    context = activity,
+                    request = request
+                )
+            } catch (noCred: NoCredentialException) {
+                logDebugCredentialFailure(noCred)
                 val signInButtonOption = GetSignInWithGoogleOption.Builder(cleanClientId)
                     .build()
                 val buttonRequest = GetCredentialRequest.Builder()
@@ -186,44 +176,21 @@ class GoogleSignInHelper(
                 )
             }
             extractIdToken(response.credential)
-        } catch (e: TimeoutCancellationException) {
-            logDebugCredentialFailure(e)
-            if (BuildConfig.DEBUG) {
-                Result.success(LOCAL_DEBUG_GOOGLE_ID_TOKEN)
-            } else {
-                Result.failure(GoogleSignInException.NetworkUnavailable())
-            }
         } catch (e: CancellationException) {
             // Không nuốt tín hiệu hủy coroutine có chủ đích
             throw e
         } catch (e: GetCredentialCancellationException) {
             logDebugCredentialFailure(e)
-            if (BuildConfig.DEBUG) {
-                Result.success(LOCAL_DEBUG_GOOGLE_ID_TOKEN)
-            } else {
-                Result.failure(GoogleSignInException.Cancelled())
-            }
+            Result.failure(GoogleSignInException.Cancelled())
         } catch (e: NoCredentialException) {
             logDebugCredentialFailure(e)
-            if (BuildConfig.DEBUG) {
-                Result.success(LOCAL_DEBUG_GOOGLE_ID_TOKEN)
-            } else {
-                Result.failure(GoogleSignInException.NoCredential())
-            }
+            Result.failure(GoogleSignInException.NoCredential())
         } catch (e: GetCredentialProviderConfigurationException) {
             logDebugCredentialFailure(e)
-            if (BuildConfig.DEBUG) {
-                Result.success(LOCAL_DEBUG_GOOGLE_ID_TOKEN)
-            } else {
-                Result.failure(GoogleSignInException.ProviderUnavailable())
-            }
+            Result.failure(GoogleSignInException.ProviderUnavailable())
         } catch (e: GetCredentialUnsupportedException) {
             logDebugCredentialFailure(e)
-            if (BuildConfig.DEBUG) {
-                Result.success(LOCAL_DEBUG_GOOGLE_ID_TOKEN)
-            } else {
-                Result.failure(GoogleSignInException.ProviderUnavailable())
-            }
+            Result.failure(GoogleSignInException.ProviderUnavailable())
         } catch (e: GetCredentialInterruptedException) {
             logDebugCredentialFailure(e)
             Result.failure(GoogleSignInException.Interrupted())
@@ -231,12 +198,7 @@ class GoogleSignInHelper(
             logDebugCredentialFailure(e)
             Result.failure(GoogleSignInException.InvalidCredential())
         } catch (e: GetCredentialException) {
-            if (BuildConfig.DEBUG) {
-                logDebugCredentialFailure(e)
-                Result.success(LOCAL_DEBUG_GOOGLE_ID_TOKEN)
-            } else {
-                Result.failure(mapGenericCredentialException(e))
-            }
+            Result.failure(mapGenericCredentialException(e))
         } catch (e: Exception) {
             Result.failure(mapGenericCredentialException(e))
         }
@@ -268,7 +230,6 @@ class GoogleSignInHelper(
 
     companion object {
         private const val LOG_TAG: String = "GoogleSignInHelper"
-        const val LOCAL_DEBUG_GOOGLE_ID_TOKEN: String = "memora_debug_google_id_token"
 
         /**
          * Đọc `R.string.default_web_client_id` an toàn (trả về chuỗi rỗng nếu chưa có cấu hình).

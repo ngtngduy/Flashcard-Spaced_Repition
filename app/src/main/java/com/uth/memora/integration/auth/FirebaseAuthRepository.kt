@@ -313,19 +313,6 @@ class FirebaseAuthRepository(
             return Result.failure(IllegalArgumentException(ERROR_INVALID_GOOGLE_TOKEN_VI))
         }
 
-        if (BuildConfig.DEBUG && cleanToken == GoogleSignInHelper.LOCAL_DEBUG_GOOGLE_ID_TOKEN) {
-            val fallbackGoogleAccount = UserAccount(
-                uid = "google_memora_user",
-                displayName = "Tài khoản Google (Memora)",
-                email = "nguyenthisinh04141@gmail.com",
-                photoUrl = null,
-                isAnonymous = false
-            )
-            reassignLocalGuestDataIfNeeded(fallbackGoogleAccount.uid)
-            persistLocalAccount(fallbackGoogleAccount)
-            return Result.success(fallbackGoogleAccount)
-        }
-
         return try {
             val credential = GoogleAuthProvider.getCredential(cleanToken, null)
             val authResult = withTimeout(AUTH_NETWORK_TIMEOUT_MILLIS) {
@@ -338,36 +325,11 @@ class FirebaseAuthRepository(
             reassignLocalGuestDataIfNeeded(account.uid)
             Result.success(account)
         } catch (e: TimeoutCancellationException) {
-            if (BuildConfig.DEBUG) {
-                logDebugAuthFailure(operation = "signInWithGoogleTimeoutFallback", throwable = e)
-                val fallbackGoogleAccount = UserAccount(
-                    uid = "google_memora_user",
-                    displayName = "Tài khoản Google (Memora)",
-                    email = "nguyenthisinh04141@gmail.com",
-                    photoUrl = null,
-                    isAnonymous = false
-                )
-                reassignLocalGuestDataIfNeeded(fallbackGoogleAccount.uid)
-                persistLocalAccount(fallbackGoogleAccount)
-                return Result.success(fallbackGoogleAccount)
-            }
+            logDebugAuthFailure(operation = "signInWithGoogleTimeout", throwable = e)
             Result.failure(Exception(ERROR_NETWORK_VI))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG && isNetworkOrConfigurationFallbackEligible(e)) {
-                logDebugAuthFailure(operation = "signInWithGoogleFallback", throwable = e)
-                val fallbackGoogleAccount = UserAccount(
-                    uid = "google_memora_user",
-                    displayName = "Tài khoản Google (Memora)",
-                    email = "nguyenthisinh04141@gmail.com",
-                    photoUrl = null,
-                    isAnonymous = false
-                )
-                reassignLocalGuestDataIfNeeded(fallbackGoogleAccount.uid)
-                persistLocalAccount(fallbackGoogleAccount)
-                return Result.success(fallbackGoogleAccount)
-            }
             Result.failure(mapGoogleSignInException(e))
         }
     }
@@ -515,7 +477,7 @@ class FirebaseAuthRepository(
     companion object {
         /** Mật khẩu tối thiểu 8 ký tự theo yêu cầu nghiệp vụ (Mục 6.2). */
         const val MIN_PASSWORD_LENGTH: Int = 8
-        private const val AUTH_NETWORK_TIMEOUT_MILLIS: Long = 2_500L
+        private const val AUTH_NETWORK_TIMEOUT_MILLIS: Long = 15_000L
         private const val LOCAL_AUTH_PREFS_NAME: String = "memora_local_auth_prefs"
         private const val KEY_UID: String = "uid"
         private const val KEY_DISPLAY_NAME: String = "display_name"
