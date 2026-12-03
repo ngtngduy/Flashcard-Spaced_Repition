@@ -146,14 +146,11 @@ class GoogleSignInHelper(
             return Result.failure(GoogleSignInException.NotConfigured())
         }
 
-        val googleIdOption = GetGoogleIdOption.Builder()
-            .setServerClientId(cleanClientId)
-            .setFilterByAuthorizedAccounts(filterByAuthorizedAccounts)
-            .setAutoSelectEnabled(false)
+        val signInButtonOption = GetSignInWithGoogleOption.Builder(cleanClientId)
             .build()
 
-        val request = GetCredentialRequest.Builder()
-            .addCredentialOption(googleIdOption)
+        val buttonRequest = GetCredentialRequest.Builder()
+            .addCredentialOption(signInButtonOption)
             .build()
 
         return try {
@@ -161,18 +158,30 @@ class GoogleSignInHelper(
             val response = try {
                 credentialManager.getCredential(
                     context = activity,
-                    request = request
+                    request = buttonRequest
                 )
-            } catch (noCred: NoCredentialException) {
-                logDebugCredentialFailure(noCred)
-                val signInButtonOption = GetSignInWithGoogleOption.Builder(cleanClientId)
+            } catch (firstErr: GetCredentialException) {
+                if (firstErr is GetCredentialCancellationException) {
+                    throw firstErr
+                }
+                if (
+                    firstErr !is NoCredentialException &&
+                    firstErr !is GetCredentialUnsupportedException
+                ) {
+                    throw firstErr
+                }
+                logDebugCredentialFailure(firstErr)
+                val googleIdOption = GetGoogleIdOption.Builder()
+                    .setServerClientId(cleanClientId)
+                    .setFilterByAuthorizedAccounts(filterByAuthorizedAccounts)
+                    .setAutoSelectEnabled(false)
                     .build()
-                val buttonRequest = GetCredentialRequest.Builder()
-                    .addCredentialOption(signInButtonOption)
+                val fallbackRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(googleIdOption)
                     .build()
                 credentialManager.getCredential(
                     context = activity,
-                    request = buttonRequest
+                    request = fallbackRequest
                 )
             }
             extractIdToken(response.credential)

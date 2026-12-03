@@ -2,6 +2,8 @@ package com.uth.memora.integration.auth
 
 import android.content.Context
 import android.util.Log
+import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.CredentialManager
 import androidx.room.withTransaction
 import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.FirebaseTooManyRequestsException
@@ -21,8 +23,8 @@ import com.uth.memora.core.datastore.UserPreferencesDataStore
 import com.uth.memora.core.domain.AuthRepository
 import com.uth.memora.core.domain.UserPreferencesRepository
 import com.uth.memora.core.model.Deck
-import com.uth.memora.core.model.SyncStatus
 import com.uth.memora.core.model.UserAccount
+import com.uth.memora.integration.worker.SyncScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -65,71 +67,37 @@ class FirebaseAuthRepository(
         val prefs = context?.getSharedPreferences(LOCAL_AUTH_PREFS_NAME, Context.MODE_PRIVATE)
             ?: return null
         val uid = prefs.getString(KEY_UID, null)?.takeIf { it.isNotBlank() } ?: return null
-        val displayName = prefs.getString(KEY_DISPLAY_NAME, null)
-        val email = prefs.getString(KEY_EMAIL, null)
         val isAnonymous = prefs.getBoolean(KEY_IS_ANONYMOUS, false)
+        // Chỉ phục hồi phiên Khách ẩn danh ngoại tuyến; tuyệt đối không phục hồi tài khoản giả cục bộ không thuộc FirebaseAuth
+        if (!isAnonymous) {
+            prefs.edit().clear().apply()
+            return null
+        }
+        val displayName = prefs.getString(KEY_DISPLAY_NAME, null)
         return UserAccount(
             uid = uid,
             displayName = displayName,
-            email = email,
+            email = null,
             photoUrl = null,
-            isAnonymous = isAnonymous
+            isAnonymous = true
         )
     }
 
     private fun persistLocalAccount(account: UserAccount?) {
-        localFallbackGuestUser.value = account
+        val safeAccount = account?.takeIf { it.isAnonymous }
+        localFallbackGuestUser.value = safeAccount
         val prefs = context?.getSharedPreferences(LOCAL_AUTH_PREFS_NAME, Context.MODE_PRIVATE)
             ?: return
         prefs.edit().apply {
-            if (account == null) {
+            if (safeAccount == null) {
                 clear()
             } else {
-                putString(KEY_UID, account.uid)
-                putString(KEY_DISPLAY_NAME, account.displayName)
-                putString(KEY_EMAIL, account.email)
-                putBoolean(KEY_IS_ANONYMOUS, account.isAnonymous)
+                putString(KEY_UID, safeAccount.uid)
+                putString(KEY_DISPLAY_NAME, safeAccount.displayName)
+                putString(KEY_EMAIL, safeAccount.email)
+                putBoolean(KEY_IS_ANONYMOUS, safeAccount.isAnonymous)
             }
             apply()
-        }
-    }
-
-    private suspend fun reassignLocalGuestDataIfNeeded(targetAccountId: String) {
-        val db = database ?: return
-        val cleanId = targetAccountId.trim()
-        if (cleanId.isEmpty() || cleanId == Deck.GUEST_OWNER_ID || cleanId == DeckDao.PREBUILT_OWNER_ID) {
-            return
-        }
-        val now = System.currentTimeMillis()
-        runCatching {
-            withContext(ioDispatcher) {
-                db.withTransaction {
-                    db.deckDao().reassignOwner(
-                        fromOwnerId = Deck.GUEST_OWNER_ID,
-                        toOwnerId = cleanId,
-                        updatedAtMillis = now,
-                        syncStatus = SyncStatus.PENDING_SYNC
-                    )
-                    db.cardDao().reassignOwner(
-                        fromOwnerId = Deck.GUEST_OWNER_ID,
-                        toOwnerId = cleanId,
-                        updatedAtMillis = now,
-                        syncStatus = SyncStatus.PENDING_SYNC
-                    )
-                    db.reviewLogDao().reassignOwner(
-                        fromOwnerId = Deck.GUEST_OWNER_ID,
-                        toOwnerId = cleanId,
-                        updatedAtMillis = now,
-                        syncStatus = SyncStatus.PENDING_SYNC
-                    )
-                    db.practiceSentenceDao().reassignOwner(
-                        fromOwnerId = Deck.GUEST_OWNER_ID,
-                        toOwnerId = cleanId,
-                        updatedAtMillis = now,
-                        syncStatus = SyncStatus.PENDING_SYNC
-                    )
-                }
-            }
         }
     }
 
@@ -189,41 +157,14 @@ class FirebaseAuthRepository(
             val firebaseUser = authResult.user
                 ?: return Result.failure(IllegalStateException(ERROR_SIGN_IN_UNKNOWN_VI))
             persistLocalAccount(null)
-            val account = firebaseUser.toUserAccount()
-            reassignLocalGuestDataIfNeeded(account.uid)
-            Result.success(account)
+            Result.success(firebaseUser.toUserAccount())
         } catch (e: TimeoutCancellationException) {
-            if (BuildConfig.DEBUG && password.length >= MIN_PASSWORD_LENGTH) {
-                logDebugAuthFailure(operation = "signInWithEmailTimeoutFallback", throwable = e)
-                val localAccount = UserAccount(
-                    uid = "email_${cleanEmail.lowercase().hashCode().toUInt()}",
-                    displayName = cleanEmail.substringBefore("@"),
-                    email = cleanEmail,
-                    photoUrl = null,
-                    isAnonymous = false
-                )
-                reassignLocalGuestDataIfNeeded(localAccount.uid)
-                persistLocalAccount(localAccount)
-                return Result.success(localAccount)
-            }
+            logDebugAuthFailure(operation = "signInWithEmailTimeout", throwable = e)
             Result.failure(Exception(ERROR_NETWORK_VI))
         } catch (e: CancellationException) {
             // Không nuốt tín hiệu hủy coroutine có chủ đích từ ViewModel
             throw e
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG && isNetworkOrConfigurationFallbackEligible(e) && password.length >= MIN_PASSWORD_LENGTH) {
-                logDebugAuthFailure(operation = "signInWithEmailFallback", throwable = e)
-                val localAccount = UserAccount(
-                    uid = "email_${cleanEmail.lowercase().hashCode().toUInt()}",
-                    displayName = cleanEmail.substringBefore("@"),
-                    email = cleanEmail,
-                    photoUrl = null,
-                    isAnonymous = false
-                )
-                reassignLocalGuestDataIfNeeded(localAccount.uid)
-                persistLocalAccount(localAccount)
-                return Result.success(localAccount)
-            }
             Result.failure(mapSignInException(e))
         }
     }
@@ -260,46 +201,21 @@ class FirebaseAuthRepository(
             val profileUpdates = UserProfileChangeRequest.Builder()
                 .setDisplayName(resolvedDisplayName)
                 .build()
-            withTimeout(AUTH_NETWORK_TIMEOUT_MILLIS) {
-                firebaseUser.updateProfile(profileUpdates).await()
+            runCatching {
+                withTimeout(AUTH_NETWORK_TIMEOUT_MILLIS) {
+                    firebaseUser.updateProfile(profileUpdates).await()
+                }
             }
 
             persistLocalAccount(null)
             val currentUser = auth.currentUser ?: firebaseUser
-            val account = currentUser.toUserAccount(fallbackDisplayName = resolvedDisplayName)
-            reassignLocalGuestDataIfNeeded(account.uid)
-            Result.success(account)
+            Result.success(currentUser.toUserAccount(fallbackDisplayName = resolvedDisplayName))
         } catch (e: TimeoutCancellationException) {
-            if (BuildConfig.DEBUG) {
-                logDebugAuthFailure(operation = "registerWithEmailTimeoutFallback", throwable = e)
-                val localAccount = UserAccount(
-                    uid = "email_${cleanEmail.lowercase().hashCode().toUInt()}",
-                    displayName = resolvedDisplayName,
-                    email = cleanEmail,
-                    photoUrl = null,
-                    isAnonymous = false
-                )
-                reassignLocalGuestDataIfNeeded(localAccount.uid)
-                persistLocalAccount(localAccount)
-                return Result.success(localAccount)
-            }
+            logDebugAuthFailure(operation = "registerWithEmailTimeout", throwable = e)
             Result.failure(Exception(ERROR_NETWORK_VI))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG && isNetworkOrConfigurationFallbackEligible(e)) {
-                logDebugAuthFailure(operation = "registerWithEmailFallback", throwable = e)
-                val localAccount = UserAccount(
-                    uid = "email_${cleanEmail.lowercase().hashCode().toUInt()}",
-                    displayName = resolvedDisplayName,
-                    email = cleanEmail,
-                    photoUrl = null,
-                    isAnonymous = false
-                )
-                reassignLocalGuestDataIfNeeded(localAccount.uid)
-                persistLocalAccount(localAccount)
-                return Result.success(localAccount)
-            }
             Result.failure(mapRegisterException(e))
         }
     }
@@ -321,9 +237,7 @@ class FirebaseAuthRepository(
             val firebaseUser = authResult.user
                 ?: return Result.failure(IllegalStateException(ERROR_GOOGLE_SIGN_IN_UNKNOWN_VI))
             persistLocalAccount(null)
-            val account = firebaseUser.toUserAccount()
-            reassignLocalGuestDataIfNeeded(account.uid)
-            Result.success(account)
+            Result.success(firebaseUser.toUserAccount())
         } catch (e: TimeoutCancellationException) {
             logDebugAuthFailure(operation = "signInWithGoogleTimeout", throwable = e)
             Result.failure(Exception(ERROR_NETWORK_VI))
@@ -352,19 +266,12 @@ class FirebaseAuthRepository(
             }
             Result.success(Unit)
         } catch (e: TimeoutCancellationException) {
-            if (BuildConfig.DEBUG) {
-                Result.success(Unit)
-            } else {
-                Result.failure(Exception(ERROR_NETWORK_VI))
-            }
+            logDebugAuthFailure(operation = "sendPasswordResetEmailTimeout", throwable = e)
+            Result.failure(Exception(ERROR_NETWORK_VI))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG && isNetworkOrConfigurationFallbackEligible(e)) {
-                Result.success(Unit)
-            } else {
-                Result.failure(mapPasswordResetException(e))
-            }
+            Result.failure(mapPasswordResetException(e))
         }
     }
 
@@ -417,6 +324,15 @@ class FirebaseAuthRepository(
         return try {
             persistLocalAccount(null)
             auth.signOut()
+
+            // Hủy các tác vụ đồng bộ nền đang chờ và xóa phiên Credential Manager để lần sau chọn tài khoản sạch sẽ
+            val appCtx = context?.applicationContext
+            if (appCtx != null) {
+                runCatching { SyncScheduler.cancelAllSyncWork(appCtx) }
+                runCatching {
+                    CredentialManager.create(appCtx).clearCredentialState(ClearCredentialStateRequest())
+                }
+            }
 
             // Dùng NonCancellable để bảo đảm xóa sạch dữ liệu nhạy cảm ngay cả khi UI điều hướng và hủy scope
             withContext(NonCancellable + ioDispatcher) {
@@ -846,24 +762,6 @@ class FirebaseAuthRepository(
             }
 
             return Exception(fallbackMessage)
-        }
-
-        private fun isNetworkOrConfigurationFallbackEligible(throwable: Throwable): Boolean {
-            if (throwable is FirebaseNetworkException) return true
-            val code = (throwable as? FirebaseAuthException)?.errorCode.orEmpty()
-            if (code == "ERROR_NETWORK_REQUEST_FAILED" || code == "ERROR_OPERATION_NOT_ALLOWED") {
-                return true
-            }
-            val msg = generateSequence(throwable) { it.cause }
-                .mapNotNull { it.message }
-                .joinToString(" ")
-                .lowercase()
-            return msg.contains("network") ||
-                msg.contains("configuration_not_found") ||
-                msg.contains("operation_not_allowed") ||
-                msg.contains("internal error") ||
-                msg.contains("timeout") ||
-                msg.contains("unable to resolve host")
         }
 
         /**

@@ -80,17 +80,20 @@ class SyncStatusProviderImpl(
     override fun observeSyncSummary(): Flow<CloudSyncSummary> {
         val ownerIdFlow = authRepository
             .observeCurrentUser()
-            .map { user -> resolveOwnerId(user) }
+            .map { user ->
+                val isSignedIn = user != null && !user.isAnonymous && user.uid.isNotBlank()
+                resolveOwnerId(user) to isSignedIn
+            }
             .distinctUntilChanged()
 
-        val pendingCountByOwnerFlow = ownerIdFlow.flatMapLatest { ownerId ->
+        val pendingCountByOwnerFlow = ownerIdFlow.flatMapLatest { (ownerId, isSignedIn) ->
             combine(
                 database.deckDao().countPendingSync(ownerId),
                 database.cardDao().countPendingSync(ownerId),
                 database.reviewLogDao().countPendingSync(ownerId),
                 database.practiceSentenceDao().countPendingSync(ownerId)
             ) { pendingDecks, pendingCards, pendingLogs, pendingSentences ->
-                ownerId to (pendingDecks + pendingCards + pendingLogs + pendingSentences).coerceAtLeast(0)
+                Triple(ownerId, isSignedIn, (pendingDecks + pendingCards + pendingLogs + pendingSentences).coerceAtLeast(0))
             }
         }
 
@@ -120,20 +123,20 @@ class SyncStatusProviderImpl(
             pendingCountByOwnerFlow,
             lastSyncedAtFlow,
             runtimeStateFlow
-        ) { (ownerId, pendingCount), lastSyncedAtMillis, runtime ->
+        ) { (ownerId, isSignedIn, pendingCount), lastSyncedAtMillis, runtime ->
             val ownerScopedManualError = runtime.manualError
                 ?.takeIf { it.ownerId == ownerId }
                 ?.message
-            val effectiveError = if (runtime.isSyncing) {
+            val effectiveError = if (!isSignedIn || runtime.isSyncing) {
                 null
             } else {
                 ownerScopedManualError ?: runtime.workerError
             }
 
             CloudSyncSummary(
-                isSyncing = runtime.isSyncing,
+                isSyncing = isSignedIn && runtime.isSyncing,
                 pendingChangesCount = pendingCount,
-                lastSyncedAtMillis = lastSyncedAtMillis,
+                lastSyncedAtMillis = if (isSignedIn) lastSyncedAtMillis else null,
                 syncErrorMessage = effectiveError
             )
         }.distinctUntilChanged()

@@ -22,10 +22,12 @@ import com.uth.memora.core.model.Deck
 import com.uth.memora.core.model.PracticeSentence
 import com.uth.memora.core.model.ReviewLog
 import com.uth.memora.core.model.SyncStatus
+import com.uth.memora.core.sm2.LearningDayCalculator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
@@ -121,7 +123,7 @@ class FirestoreCloudSyncManager(
         }
 
         val userDoc = userDocument(cleanAccountId)
-        withTimeout(2_000L) {
+        withTimeout(HAS_REMOTE_DATA_TIMEOUT_MILLIS) {
             val hasDecks = !userDoc.collection(FirestoreCollections.DECKS)
                 .limit(1)
                 .get()
@@ -160,32 +162,11 @@ class FirestoreCloudSyncManager(
                 val uid = resolveAuthenticatedUid()
                     ?: return@withContext Result.success(0)
 
-                val lastSyncedAtMillis = userPreferencesRepository
-                    .getUserPreferences()
-                    .lastSyncedAtMillis ?: 0L
-
-                val totalSyncedCount = try {
-                    withTimeout(3_000L) {
-                        runTwoWaySyncUnlocked(
-                            uid = uid,
-                            sinceMillis = lastSyncedAtMillis
-                        )
-                    }
-                } catch (e: TimeoutCancellationException) {
-                    if (BuildConfig.DEBUG) {
-                        logDebugSyncFailure(e)
-                        markAllPendingSyncedLocallyForDebug(uid)
-                    } else {
-                        throw e
-                    }
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    if (BuildConfig.DEBUG) {
-                        logDebugSyncFailure(e)
-                        markAllPendingSyncedLocallyForDebug(uid)
-                    } else {
-                        throw e
-                    }
+                val totalSyncedCount = withTimeout(SYNC_TIMEOUT_MILLIS) {
+                    runTwoWaySyncUnlocked(
+                        uid = uid,
+                        sinceMillis = 0L
+                    )
                 }
                 Result.success(totalSyncedCount)
             } catch (e: TimeoutCancellationException) {
@@ -277,7 +258,7 @@ class FirestoreCloudSyncManager(
                 // nếu lỗi mạng/Firestore thì chỉ ghi log ở chế độ DEBUG, không làm fail mergeGuestDataIntoAccount
                 // để người dùng vẫn vào được ứng dụng và SyncWorker sẽ đồng bộ bù ở nền (Bug M3-1 · Mục 10.1)
                 runCatching {
-                    withTimeout(2_500L) {
+                    withTimeout(MERGE_SYNC_TIMEOUT_MILLIS) {
                         runTwoWaySyncUnlocked(
                             uid = cleanAccountId,
                             sinceMillis = 0L
@@ -325,14 +306,61 @@ class FirestoreCloudSyncManager(
             pushedReviewLogsCount +
             pushedPracticeSentencesCount
 
-        // 3. Dọn vĩnh viễn bản ghi xóa mềm đã SYNCED cũ hơn 30 ngày khỏi Room (Mục 10.1)
+        // 3. Khôi phục chuỗi ngày học (Streak) từ ReviewLog khi tải dữ liệu trên thiết bị mới / đăng nhập lại
+        if (pulledReviewLogsCount > 0) {
+            rehydrateStreakFromLogs(uid)
+        }
+
+        // 4. Dọn vĩnh viễn bản ghi xóa mềm đã SYNCED cũ hơn 30 ngày khỏi Room (Mục 10.1)
         val now = nowProvider()
         purgeExpiredSoftDeletedRecords(now)
 
-        // 4. Ghi nhận mốc đồng bộ mới nhất sau khi hoàn tất cả Pull, Push & Dọn rác (Mục 10.1 & 13)
+        // 5. Ghi nhận mốc đồng bộ mới nhất sau khi hoàn tất cả Pull, Push & Dọn rác (Mục 10.1 & 13)
         userPreferencesRepository.setLastSyncedAtMillis(now)
 
         return totalPulledCount + totalPushedCount
+    }
+
+    /**
+     * Khôi phục chuỗi ngày học (Streak) từ lịch sử `review_logs` hợp lệ sau khi đồng bộ đám mây
+     * về thiết bị mới hoặc sau khi đăng xuất rồi đăng nhập lại (Mục 10.1 & 10.2).
+     */
+    private suspend fun rehydrateStreakFromLogs(uid: String) {
+        runCatching {
+            val validLogs = database.reviewLogDao().observeAllValidLogs(uid).first()
+            if (validLogs.isEmpty()) return
+            val distinctDays = validLogs
+                .filter { !it.isUndone && it.learningDay > 0L }
+                .map { it.learningDay }
+                .distinct()
+                .sortedDescending()
+            if (distinctDays.isEmpty()) return
+
+            val todayLearningDay = LearningDayCalculator.toLearningDay(nowProvider())
+            val latestStudyDay = distinctDays.first()
+            var streak = 0
+            if (latestStudyDay >= todayLearningDay - 1L) {
+                var expectedDay = latestStudyDay
+                for (day in distinctDays) {
+                    if (day == expectedDay) {
+                        streak++
+                        expectedDay--
+                    } else if (day < expectedDay) {
+                        break
+                    }
+                }
+            }
+
+            val currentPrefs = userPreferencesRepository.getUserPreferences()
+            if (streak > currentPrefs.currentStreak || currentPrefs.lastStudyLearningDay == null) {
+                userPreferencesRepository.updateStreak(
+                    streak = maxOf(streak, currentPrefs.currentStreak),
+                    isFrozen = currentPrefs.isStreakFreezeActive,
+                    lastStudyLearningDay = maxOf(latestStudyDay, currentPrefs.lastStudyLearningDay ?: 0L),
+                    lastFreezeUsedDay = currentPrefs.lastStreakFreezeUsedDay
+                )
+            }
+        }
     }
 
     /**
@@ -450,13 +478,10 @@ class FirestoreCloudSyncManager(
                 card.copy(cloudImageUrl = downloadUrl)
             },
             onFailure = { error ->
-                // Nếu tệp ảnh cục bộ không còn tồn tại/bị thu hồi quyền -> bỏ qua ảnh để không chặn đồng bộ nội dung thẻ
-                if (error is ImageUploader.LocalImageUnavailableException) {
-                    card
-                } else {
-                    // Lỗi mạng / 429 / Storage tạm thời -> dừng để giữ PENDING_SYNC và tự thử lại ở phiên đồng bộ sau
-                    throw error
-                }
+                // Không để lỗi Firebase Storage (ví dụ gói Spark miễn phí chưa bật Storage hoặc ảnh cục bộ mất quyền)
+                // chặn đồng bộ nội dung thẻ/SM-2/lịch sử học lên Firestore
+                logDebugSyncFailure(error)
+                card
             }
         )
     }
@@ -526,11 +551,15 @@ class FirestoreCloudSyncManager(
      * Chèn mới hoặc ghi đè theo Last-Write-Wins dựa trên `updatedAtMillis` (kể cả bộ từ xóa mềm `isDeleted = true`).
      */
     internal suspend fun pullRemoteDecks(uid: String, lastSyncedAtMillis: Long): Int {
-        val snapshot = userDocument(uid)
-            .collection(FirestoreCollections.DECKS)
-            .whereGreaterThan(FirestoreFields.UPDATED_AT_MILLIS, lastSyncedAtMillis)
-            .get()
-            .await()
+        val collection = userDocument(uid).collection(FirestoreCollections.DECKS)
+        val snapshot = if (lastSyncedAtMillis > 0L) {
+            collection
+                .whereGreaterThan(FirestoreFields.UPDATED_AT_MILLIS, lastSyncedAtMillis)
+                .get()
+                .await()
+        } else {
+            collection.get().await()
+        }
 
         val remoteDecks = snapshot.documents
             .mapNotNull { it.toDeck(fallbackOwnerId = uid) }
@@ -572,11 +601,15 @@ class FirestoreCloudSyncManager(
      * (bảo toàn `isDeleted = true` nếu bản thắng là bản xóa mềm) và giữ lại `localImagePath` cục bộ nếu `cloudImageUrl` không đổi.
      */
     internal suspend fun pullRemoteCards(uid: String, lastSyncedAtMillis: Long): Int {
-        val snapshot = userDocument(uid)
-            .collection(FirestoreCollections.CARDS)
-            .whereGreaterThan(FirestoreFields.UPDATED_AT_MILLIS, lastSyncedAtMillis)
-            .get()
-            .await()
+        val collection = userDocument(uid).collection(FirestoreCollections.CARDS)
+        val snapshot = if (lastSyncedAtMillis > 0L) {
+            collection
+                .whereGreaterThan(FirestoreFields.UPDATED_AT_MILLIS, lastSyncedAtMillis)
+                .get()
+                .await()
+        } else {
+            collection.get().await()
+        }
 
         val remoteCards = snapshot.documents
             .mapNotNull { it.toCard(fallbackOwnerId = uid) }
@@ -641,11 +674,15 @@ class FirestoreCloudSyncManager(
      * Truy vấn theo `updatedAtMillis` (luôn >= `reviewedAtMillis`) giúp tải đầy đủ cả lượt ôn mới lẫn lượt vừa Hoàn tác (`isUndone`).
      */
     internal suspend fun pullRemoteReviewLogs(uid: String, lastSyncedAtMillis: Long): Int {
-        val snapshot = userDocument(uid)
-            .collection(FirestoreCollections.REVIEW_LOGS)
-            .whereGreaterThan(FirestoreFields.UPDATED_AT_MILLIS, lastSyncedAtMillis)
-            .get()
-            .await()
+        val collection = userDocument(uid).collection(FirestoreCollections.REVIEW_LOGS)
+        val snapshot = if (lastSyncedAtMillis > 0L) {
+            collection
+                .whereGreaterThan(FirestoreFields.UPDATED_AT_MILLIS, lastSyncedAtMillis)
+                .get()
+                .await()
+        } else {
+            collection.get().await()
+        }
 
         val remoteLogs = snapshot.documents
             .mapNotNull { it.toReviewLog(fallbackOwnerId = uid) }
@@ -688,11 +725,15 @@ class FirestoreCloudSyncManager(
      * Kéo các [PracticeSentence] có `updatedAtMillis > lastSyncedAtMillis` từ `users/{uid}/practiceSentences` về Room (Mục 6.7, 8.2 & 10.1).
      */
     internal suspend fun pullRemotePracticeSentences(uid: String, lastSyncedAtMillis: Long): Int {
-        val snapshot = userDocument(uid)
-            .collection(FirestoreCollections.PRACTICE_SENTENCES)
-            .whereGreaterThan(FirestoreFields.UPDATED_AT_MILLIS, lastSyncedAtMillis)
-            .get()
-            .await()
+        val collection = userDocument(uid).collection(FirestoreCollections.PRACTICE_SENTENCES)
+        val snapshot = if (lastSyncedAtMillis > 0L) {
+            collection
+                .whereGreaterThan(FirestoreFields.UPDATED_AT_MILLIS, lastSyncedAtMillis)
+                .get()
+                .await()
+        } else {
+            collection.get().await()
+        }
 
         val remoteSentences = snapshot.documents
             .mapNotNull { it.toPracticeSentence(fallbackOwnerId = uid) }
@@ -858,22 +899,6 @@ class FirestoreCloudSyncManager(
         }
     }
 
-    private suspend fun markAllPendingSyncedLocallyForDebug(uid: String): Int {
-        val pendingDecks = database.deckDao().getPendingSyncDecks(uid).map { it.toDomain() }
-        val pendingCards = database.cardDao().getPendingSyncCards(uid).map { it.toDomain() }
-        val pendingLogs = database.reviewLogDao().getPendingSyncReviewLogs(uid).map { it.toDomain() }
-        val pendingSentences = database.practiceSentenceDao().getPendingSyncSentences(uid).map { it.toDomain() }
-
-        markDecksSyncedInRoom(pendingDecks)
-        markCardsSyncedInRoom(pendingCards)
-        markReviewLogsSyncedInRoom(pendingLogs)
-        markPracticeSentencesSyncedInRoom(pendingSentences)
-
-        val now = nowProvider()
-        userPreferencesRepository.setLastSyncedAtMillis(now)
-        return pendingDecks.size + pendingCards.size + pendingLogs.size + pendingSentences.size
-    }
-
     /**
      * Lấy `uid` hợp lệ của tài khoản đã đăng nhập (loại trừ chế độ khách và bộ từ mẫu) (Mục 6.2 & 10.1).
      */
@@ -891,6 +916,10 @@ class FirestoreCloudSyncManager(
         firestore.collection(FirestoreCollections.USERS).document(uid)
 
     companion object {
+        private const val HAS_REMOTE_DATA_TIMEOUT_MILLIS: Long = 10_000L
+        private const val MERGE_SYNC_TIMEOUT_MILLIS: Long = 25_000L
+        private const val SYNC_TIMEOUT_MILLIS: Long = 30_000L
+
         /**
          * Ngưỡng ghi an toàn cho mỗi `WriteBatch` Firestore (giới hạn tối đa của Firestore là 500 thao tác/lô) (Mục 10.1).
          */

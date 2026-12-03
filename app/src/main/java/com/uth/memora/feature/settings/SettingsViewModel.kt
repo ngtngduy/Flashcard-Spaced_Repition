@@ -8,6 +8,7 @@ import com.uth.memora.core.domain.SyncStatusProvider
 import com.uth.memora.core.domain.UserPreferencesRepository
 import com.uth.memora.core.model.ThemeMode
 import com.uth.memora.core.model.UserPreferences
+import com.uth.memora.integration.sync.SyncStatusProviderImpl
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +27,7 @@ class SettingsViewModel(
     private val userPreferencesRepository: UserPreferencesRepository,
     private val authRepository: AuthRepository,
     private val syncStatusProvider: SyncStatusProvider,
+    @Suppress("unused")
     private val cloudSyncManager: CloudSyncManager,
     private val onAccountLocalCleanup: (suspend (String) -> Unit)? = null
 ) : ViewModel() {
@@ -199,10 +201,21 @@ class SettingsViewModel(
     }
 
     /**
-     * Bấm nút "Đồng bộ ngay": kích hoạt đồng bộ thủ công qua [SyncStatusProvider] & [CloudSyncManager].
+     * Bấm nút "Đồng bộ ngay": kích hoạt đồng bộ thủ công qua [SyncStatusProvider].
      */
     fun syncNow() {
-        if (_uiState.value.isManualSyncInProgress || _uiState.value.syncSummary.isSyncing) return
+        val currentState = _uiState.value
+        if (currentState.isManualSyncInProgress || currentState.syncSummary.isSyncing) return
+
+        if (!currentState.isSignedInAccount) {
+            _uiState.update {
+                it.copy(
+                    feedbackMessage = null,
+                    errorMessage = "Vui lòng đăng nhập tài khoản để đồng bộ dữ liệu lên đám mây."
+                )
+            }
+            return
+        }
 
         viewModelScope.launch {
             _uiState.update {
@@ -213,16 +226,9 @@ class SettingsViewModel(
                 )
             }
 
-            val providerResult = syncStatusProvider.triggerImmediateSync()
-            val managerResult = if (providerResult.isSuccess) {
-                providerResult
-            } else {
-                cloudSyncManager.syncPendingChanges()
-            }
+            val syncResult = syncStatusProvider.triggerImmediateSync()
 
-            managerResult.onSuccess { syncedCount ->
-                val now = System.currentTimeMillis()
-                userPreferencesRepository.setLastSyncedAtMillis(now)
+            syncResult.onSuccess { syncedCount ->
                 _uiState.update {
                     it.copy(
                         isManualSyncInProgress = false,
@@ -279,6 +285,7 @@ class SettingsViewModel(
 
             authRepository.signOut()
                 .onSuccess {
+                    (syncStatusProvider as? SyncStatusProviderImpl)?.clearSyncError()
                     if (!uidToCleanup.isNullOrBlank()) {
                         runCatching { onAccountLocalCleanup?.invoke(uidToCleanup) }
                     }

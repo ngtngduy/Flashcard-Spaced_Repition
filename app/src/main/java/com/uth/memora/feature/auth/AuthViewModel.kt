@@ -39,6 +39,9 @@ class AuthViewModel(
     private val _uiState = MutableStateFlow(AuthUiState(currentMode = initialMode))
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
 
+    @Volatile
+    private var isGooglePickerInProgress: Boolean = false
+
     init {
         refreshLocalGuestDataFlag()
     }
@@ -277,16 +280,35 @@ class AuthViewModel(
     }
 
     /**
+     * Khóa nút đăng nhập ngay khi người dùng vừa bấm "Tiếp tục với Google" để tránh bấm đúp
+     * làm Android Credential Manager tự hủy yêu cầu trước đó (`Request cancelled by Memora`).
+     */
+    fun onGoogleSignInStarted() {
+        val state = _uiState.value
+        if (state.isLoading || state.isGuestLoading || state.isMergingGuestData) return
+        isGooglePickerInProgress = true
+        _uiState.update {
+            it.copy(
+                isLoading = true,
+                errorMessage = null,
+                resetEmailSent = false
+            )
+        }
+    }
+
+    /**
      * Đăng nhập tài khoản Google bằng `idToken` từ `GoogleSignInHelper` (Mục 6.2 & 10.1).
      * Kiểm tra dữ liệu Khách cục bộ trước khi đăng nhập để bật `MergeGuestDialog` nếu cần.
      */
     fun signInWithGoogle(idToken: String) {
         val state = _uiState.value
-        if (state.isLoading || state.isGuestLoading || state.isMergingGuestData) return
+        val wasFromPicker = isGooglePickerInProgress
+        isGooglePickerInProgress = false
+        if ((!wasFromPicker && state.isLoading) || state.isGuestLoading || state.isMergingGuestData) return
 
         val cleanToken = idToken.trim()
         if (cleanToken.isEmpty()) {
-            _uiState.update { it.copy(errorMessage = ERROR_GOOGLE_SIGN_IN_FAILED_VI) }
+            _uiState.update { it.copy(isLoading = false, errorMessage = ERROR_GOOGLE_SIGN_IN_FAILED_VI) }
             return
         }
 
@@ -301,6 +323,7 @@ class AuthViewModel(
      * Bỏ qua hiển thị lỗi đỏ nếu người dùng chủ động hủy hộp thoại chọn tài khoản Google (Mục 6.2).
      */
     fun onGoogleSignInError(throwable: Throwable) {
+        isGooglePickerInProgress = false
         if (throwable is GoogleSignInException.Cancelled) {
             _uiState.update { it.copy(isLoading = false) }
             return
@@ -488,6 +511,10 @@ class AuthViewModel(
                 onSuccess = { account ->
                     val isOfficialAccount = !account.isAnonymous && account.uid.isNotBlank()
                     if (!hadLocalGuestData || !isOfficialAccount) {
+                        if (isOfficialAccount) {
+                            // Kéo dữ liệu đám mây của tài khoản về máy ngay khi vừa đăng nhập (best-effort)
+                            runCatching { cloudSyncManager?.syncPendingChanges() }
+                        }
                         _uiState.update {
                             it.copy(
                                 isLoading = false,

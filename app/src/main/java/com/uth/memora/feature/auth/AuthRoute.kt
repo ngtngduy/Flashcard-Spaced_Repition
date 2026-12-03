@@ -68,6 +68,7 @@ fun AuthRoute(
         onSendResetLinkClick = viewModel::submitForgotPassword,
         onGoogleSignInClick = {
             if (!uiState.isLoading && !uiState.isGuestLoading && !uiState.isMergingGuestData) {
+                viewModel.onGoogleSignInStarted()
                 coroutineScope.launch {
                     googleSignInHelper.getGoogleIdToken(context)
                         .onSuccess { idToken -> viewModel.signInWithGoogle(idToken) }
