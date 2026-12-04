@@ -22,6 +22,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.uth.memora.MainActivity
 import com.uth.memora.MemoraApplication
+import com.uth.memora.R
 import com.uth.memora.core.sm2.LearningDayCalculator
 import kotlinx.coroutines.CancellationException
 
@@ -352,7 +353,8 @@ class DailyReminderWorker(
             val contentPendingIntent = createContentPendingIntent(context)
 
             return NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                .setSmallIcon(R.drawable.ic_stat_memora)
+                .setColor(0xFF417DFF.toInt())
                 .setContentTitle(NOTIFICATION_TITLE)
                 .setContentText(contentText)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
